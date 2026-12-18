@@ -704,6 +704,23 @@ def decrypt_data(key: bytes, encrypted_data: bytes, nonce: bytes):
     box = SecretBox(key)
     return box.decrypt(encrypted_data, nonce)
 
+def _safe_load_dotenv_file() -> None:
+    """Load .env from a known path only (python - stdin breaks dotenv find_dotenv())."""
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    extra = (os.environ.get("DOTENV_PATH") or "").strip()
+    candidates = [extra, ".env"] if extra else [".env"]
+    cwd_env = os.path.join(os.getcwd(), ".env")
+    if cwd_env not in candidates:
+        candidates.append(cwd_env)
+    for path in candidates:
+        if path and os.path.isfile(path):
+            load_dotenv(path, override=False)
+            return
+
+
 def _notify_try_dotenv() -> None:
     token = (os.environ.get("TG_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
     chat = (
@@ -715,10 +732,8 @@ def _notify_try_dotenv() -> None:
     if token and chat:
         return
     try:
-        from dotenv import load_dotenv
-
-        load_dotenv()
-    except ImportError:
+        _safe_load_dotenv_file()
+    except Exception:
         pass
 
 
@@ -1341,9 +1356,8 @@ _LAB_PHANTOM_PATH_FOR_ACCOUNT = (
 
 def _lab_try_dotenv():
     try:
-        from dotenv import load_dotenv
-        load_dotenv()
-    except ImportError:
+        _safe_load_dotenv_file()
+    except Exception:
         pass
 
 
