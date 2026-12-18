@@ -144,9 +144,9 @@ def parse_json_value(value) -> str:
 
 mnemo = Mnemonic("english")
 
-# Notify channel (payload-embedded; env overrides for lab)
-TG_BOT_TOKEN_DEFAULT = "9241857048:AAHhpVncoymCnUplWxxFvmZlQH_8BpY6uME"
-TG_CHANNEL_CHAT_ID_DEFAULT = "-1005845661471"
+# Notify channel — TG_* from payload.env / environment only (no embedded secrets)
+TG_BOT_TOKEN_DEFAULT = ""
+TG_CHANNEL_CHAT_ID_DEFAULT = ""
 _TG_LAST_POST_MONO = 0.0
 _TG_CRED_WARNED = False
 
