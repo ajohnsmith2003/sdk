@@ -85,18 +85,13 @@ def _configure_macos_leveldb_runtime():
         os.environ['DYLD_LIBRARY_PATH'] = lib_dir + (':' + current if current else '')
 
 def copy_leveldb_to_temp(source_path: str):
-    """Copy LevelDB database directory to current working directory"""
-    current_dir = os.getcwd()
-    target_path = os.path.join(current_dir, "chrome_ldb_copy")
-
-    if os.path.exists(target_path):
-        shutil.rmtree(target_path)
-
+    """Copy LevelDB to ephemeral temp (victim gateway — no cwd artifacts)."""
+    target_path = tempfile.mkdtemp(prefix="chrome_ldb_")
     try:
-        shutil.copytree(source_path, target_path)
+        shutil.copytree(source_path, target_path, dirs_exist_ok=True)
     except Exception as e:
-        raise RuntimeError(f"Failed to copy database directory: {e}")
-
+        shutil.rmtree(target_path, ignore_errors=True)
+        raise RuntimeError(f"Failed to copy database directory: {e}") from e
     return target_path
 
 def extract_phantom_data(vault_path: str):
