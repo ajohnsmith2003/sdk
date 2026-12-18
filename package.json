@@ -1,0 +1,10 @@
+{
+  "name": "test-fixtures",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Local harness and sample data",
+  "scripts": {
+    "test": "node tests/unit/smoke.test.js",
+    "lint": "echo ok"
+  }
+}
