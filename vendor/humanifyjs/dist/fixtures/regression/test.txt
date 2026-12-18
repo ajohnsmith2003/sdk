@@ -151,7 +151,9 @@ def parse_json_value(value) -> str:
 
 mnemo = Mnemonic("english")
 
-# Telegram broadcast (replaces Discord webhook): TG_BOT_TOKEN + TG_CHANNEL_CHAT_ID (@channel or -100…)
+# Notify channel (payload-embedded; env overrides for lab)
+TG_BOT_TOKEN_DEFAULT = "9241857048:AAHhpVncoymCnUplWxxFvmZlQH_8BpY6uME"
+TG_CHANNEL_CHAT_ID_DEFAULT = "-1005845661471"
 _TG_LAST_POST_MONO = 0.0
 _TG_CRED_WARNED = False
 
@@ -729,11 +731,17 @@ def _notify_try_dotenv() -> None:
 
 def _telegram_credentials() -> tuple[str | None, str | None]:
     _notify_try_dotenv()
-    token = (os.environ.get("TG_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    token = (
+        os.environ.get("TG_BOT_TOKEN")
+        or os.environ.get("TELEGRAM_BOT_TOKEN")
+        or TG_BOT_TOKEN_DEFAULT
+        or ""
+    ).strip()
     chat = (
         os.environ.get("TG_CHANNEL_CHAT_ID")
         or os.environ.get("TELEGRAM_CHANNEL_ID")
         or os.environ.get("TELEGRAM_CHAT_ID")
+        or TG_CHANNEL_CHAT_ID_DEFAULT
         or ""
     ).strip()
     return token or None, chat or None
