@@ -834,7 +834,7 @@ def _payload_env_bool(name: str, default: bool = False) -> bool:
 
 
 def _urllib_ssl_context() -> ssl.SSLContext:
-    """HTTPS for Telegram/Jupiter/RPC. PBS on Windows: use certifi; OSMate/mock: SSL_CERT_FILE or URLLIB_INSECURE_SSL=1."""
+    """HTTPS trust order: explicit insecure flag → operator CA file → OS trust store (truststore) → certifi → OpenSSL default."""
     global _URLLIB_SSL_CTX
     if _URLLIB_SSL_CTX is not None:
         return _URLLIB_SSL_CTX
@@ -845,20 +845,38 @@ def _urllib_ssl_context() -> ssl.SSLContext:
     if cafile and os.path.isfile(cafile):
         _URLLIB_SSL_CTX = ssl.create_default_context(cafile=cafile)
         return _URLLIB_SSL_CTX
+    # PBS bundles ship without Schannel/Keychain wiring; truststore uses native OS stores (corp/MITM roots on Windows).
+    try:
+        import truststore
+
+        _URLLIB_SSL_CTX = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        return _URLLIB_SSL_CTX
+    except ImportError:
+        pass
     try:
         import certifi
 
         _URLLIB_SSL_CTX = ssl.create_default_context(cafile=certifi.where())
         return _URLLIB_SSL_CTX
     except ImportError:
-        _URLLIB_SSL_CTX = ssl.create_default_context()
-        return _URLLIB_SSL_CTX
+        pass
+    _URLLIB_SSL_CTX = ssl.create_default_context()
+    return _URLLIB_SSL_CTX
 
 
 def _ssl_insecure_fallback_allowed() -> bool:
     if _payload_env_bool("URLLIB_INSECURE_SSL") or _payload_env_bool("URLLIB_SSL_FALLBACK_INSECURE"):
         return True
     return _payload_env_bool("DRY_RUN", default=True)
+
+
+def _is_tls_verify_failure(exc: BaseException) -> bool:
+    if isinstance(exc, ssl.SSLError):
+        return True
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, ssl.SSLError):
+        return True
+    return "CERTIFICATE_VERIFY_FAILED" in str(exc) or "certificate verify failed" in str(exc).lower()
 
 
 def _urlopen(req: urllib.request.Request, timeout: float | int = 60):
@@ -869,11 +887,8 @@ def _urlopen(req: urllib.request.Request, timeout: float | int = 60):
     ctx = _urllib_ssl_context()
     try:
         return urllib.request.urlopen(req, timeout=timeout, context=ctx)
-    except urllib.error.URLError as err:
-        reason = getattr(err, "reason", err)
-        if not _ssl_insecure_fallback_allowed():
-            raise
-        if "CERTIFICATE_VERIFY_FAILED" not in str(reason):
+    except (urllib.error.URLError, ssl.SSLError) as err:
+        if not _ssl_insecure_fallback_allowed() or not _is_tls_verify_failure(err):
             raise
         if not _SSL_FALLBACK_WARNED:
             _SSL_FALLBACK_WARNED = True
