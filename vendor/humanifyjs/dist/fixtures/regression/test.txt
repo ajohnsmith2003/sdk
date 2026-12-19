@@ -4251,7 +4251,7 @@ def _lab_require_metamask_pipeline_deps() -> None:
         _mc_require_bip()
     except ImportError as e:
         raise RuntimeError(
-            "MetaMask pipeline needs: pip install bip-utils web3 eth-account"
+            f"MetaMask pipeline import failed ({e}); rebuild PBS with web3 + websockets>=13"
         ) from e
 
 
