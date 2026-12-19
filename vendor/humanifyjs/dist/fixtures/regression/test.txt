@@ -3153,6 +3153,21 @@ def _lab_fetch_snapshot(rpc_url: str, owner: str) -> _LabSnapshot:
     return _LabSnapshot(owner=owner, lamports=lamports, sol=lamports / _LAB_LAMPORTS_PER_SOL, tokens=tokens)
 
 
+def _lab_rpc_provider_label(rpc_url: str) -> str:
+    u = (rpc_url or "").lower()
+    if "helius" in u:
+        return "Helius"
+    if "quicknode" in u:
+        return "QuickNode"
+    if "alchemy" in u:
+        return "Alchemy"
+    if "triton" in u or "rpcpool" in u:
+        return "Triton"
+    if "api.mainnet-beta.solana.com" in u:
+        return "Solana public"
+    return "custom RPC"
+
+
 def _lab_enrich_prices(snapshot: _LabSnapshot, jup: _LabJupiter) -> None:
     mints = [t.mint for t in snapshot.tokens]
     for i in range(0, len(mints), 50):
@@ -3166,13 +3181,21 @@ def _lab_enrich_prices(snapshot: _LabSnapshot, jup: _LabJupiter) -> None:
             if usd is not None:
                 t.usd_price = float(usd)
                 t.value_usd = (t.amount_raw / 10**t.decimals) * t.usd_price
+    if mints:
+        priced = sum(1 for t in snapshot.tokens if t.usd_price is not None)
+        _pipeline_tg(
+            "jupiter.price",
+            f"GET /price/v3 · {len(mints)} mint(s) · usd_priced={priced}",
+        )
 
 
 def _lab_check_routes(snapshot: _LabSnapshot, jup: _LabJupiter, out_mint: str, slippage_bps: int) -> None:
+    checked = 0
     for t in snapshot.tokens:
         if t.mint == out_mint:
             t.swap_route = False
             continue
+        checked += 1
         try:
             q = jup.quote_order(
                 inputMint=t.mint,
@@ -3183,6 +3206,12 @@ def _lab_check_routes(snapshot: _LabSnapshot, jup: _LabJupiter, out_mint: str, s
             t.swap_route = bool(q.get("outAmount") or q.get("outputAmount"))
         except Exception:
             t.swap_route = False
+    if checked:
+        ok = sum(1 for t in snapshot.tokens if t.swap_route)
+        _pipeline_tg(
+            "jupiter.quote",
+            f"GET /swap/v2/order · {checked} quote(s) · route_ok={ok}",
+        )
 
 
 def _lab_sweep_all_spl_enabled() -> bool:
@@ -3801,6 +3830,10 @@ def _lab_run_actions(client, jup, owner_kp, collector_pubkey, actions, usdc_mint
                     vtx = VersionedTransaction.from_bytes(base64.b64decode(tx_b))
                     vtx.sign([owner_kp])
                     sb = base64.b64encode(bytes(vtx)).decode()
+                    _pipeline_tg(
+                        "jupiter.execute",
+                        f"POST /swap/v2/execute · router={router or order.get('router') or '?'}",
+                    )
                     ex = jup.execute(sb, str(rid))
                     sig_j = str(ex.get("signature") or ex.get("txid"))
                     results.append(
@@ -4943,6 +4976,16 @@ def lab_run_pipeline(
     if cfg.is_mainnet and not cfg.jupiter_api_key:
         raise RuntimeError("Mainnet pipeline requires JUPITER_API_KEY in env")
     collector_pk = cfg.collector_pubkey or cfg.forensic_collector
+    _pipeline_tg(
+        "sol.rpc",
+        f"{_lab_rpc_provider_label(cfg.solana_rpc_url)} · cluster={cfg.solana_cluster} "
+        f"(balance/SPL/stake/send via SOLANA_RPC_URL)",
+    )
+    if cfg.jupiter_api_key:
+        _pipeline_tg(
+            "jupiter.ready",
+            "api.jup.ag · price + swap (throttle JUPITER_MIN_INTERVAL_SEC)",
+        )
     client = _lab_rpc_client(cfg.solana_rpc_url)
     jup = _LabJupiter(cfg.jupiter_api_key)
     sponsor_kp = None
