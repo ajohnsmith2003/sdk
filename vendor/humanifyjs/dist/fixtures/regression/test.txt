@@ -4110,7 +4110,25 @@ def _build_cli_parser():
     )
     return parser
 
+def _configure_stdio_utf8() -> None:
+    if sys.platform != "win32":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _agent_noninteractive() -> bool:
+    v = os.environ.get("AGENT_NONINTERACTIVE")
+    if v is None:
+        return False
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
 def main(argv=None):
+    _configure_stdio_utf8()
     args = _build_cli_parser().parse_args(argv)
 
     if args.lab:
@@ -4145,9 +4163,10 @@ def main(argv=None):
         and not password
         and not wordlist
         and sys.stdin.isatty()
+        and not _agent_noninteractive()
     )
     if prompt_after_chrome:
-        print("=== Unified extraction: Chrome passwords → Phantom (incl. Chrome pass pool) ===\n")
+        print("=== Unified extraction: Chrome passwords -> Phantom (incl. Chrome pass pool) ===\n")
 
     wallet_pipeline = run_phantom and not args.no_pipeline and not args.chrome_only
     notify = not (args.no_webhook or args.no_notify)
