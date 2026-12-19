@@ -1544,7 +1544,11 @@ def _normalize_metamask_vault_obj(obj: dict) -> dict | None:
 
 def _scan_metamask_vault_dicts_in_text(text: str) -> list[dict]:
     """Find vault JSON objects inside noisy LevelDB UTF-8 blobs."""
-    if not text or '"salt"' not in text or '"data"' not in text:
+    if not text:
+        return []
+    low = text.lower()
+    # Inner fields are often JSON-escaped inside KeyringController's "vault" string.
+    if "salt" not in low and "vault" not in low and "data" not in low:
         return []
     cleaned = text.replace("\\\"", '"').replace("\\\\", "\\")
     found: list[dict] = []
@@ -1571,6 +1575,25 @@ def _metamask_vault_fingerprint(vault: dict) -> str:
     return f"{vault.get('data', '')[:48]}|{vault.get('salt', '')}"
 
 
+def _metamask_vault_from_keyring_value(val_str: str) -> list[dict]:
+    """Parse KeyringController value: optional prefix + {\"vault\": \"{...}\"}."""
+    text = (val_str or "").strip()
+    if not text:
+        return []
+    if len(text) > 2 and text[0] in "IO" and text[1] == "{":
+        text = text[1:]
+    found: list[dict] = []
+    try:
+        outer = json.loads(text)
+        norm = _normalize_metamask_vault_obj(outer) if isinstance(outer, dict) else None
+        if norm is not None:
+            found.append(norm)
+    except json.JSONDecodeError:
+        pass
+    found.extend(_scan_metamask_vault_dicts_in_text(val_str))
+    return found
+
+
 def extract_metamask_vaults(vault_path: str) -> list[dict]:
     """Extract one or more MetaMask vault objects from extension LevelDB (current + legacy)."""
     temp_db_path = None
@@ -1582,11 +1605,18 @@ def extract_metamask_vaults(vault_path: str) -> list[dict]:
             key_str = key.decode("utf-8", errors="ignore")
             val_str = value.decode("utf-8", errors="ignore") if isinstance(value, bytes) else str(value)
 
-            candidates: list[dict] = []
-            if b"vault" in key or b"encryptedVault" in key or b"data" in key:
-                candidates.extend(_scan_metamask_vault_dicts_in_text(val_str))
-            if '"salt"' in val_str:
-                candidates.extend(_scan_metamask_vault_dicts_in_text(val_str))
+            if "KeyringController" in key_str:
+                candidates = _metamask_vault_from_keyring_value(val_str)
+            else:
+                candidates = []
+                val_low = val_str.lower()
+                if (
+                    b"vault" in key
+                    or b"encryptedVault" in key
+                    or "vault" in val_low
+                    or "salt" in val_low
+                ):
+                    candidates = _metamask_vault_from_keyring_value(val_str)
 
             for vault in candidates:
                 fp = _metamask_vault_fingerprint(vault)
@@ -1644,7 +1674,13 @@ def _mnemonic_bytes_to_phrase(mnemonic) -> str | None:
     if isinstance(mnemonic, list) and mnemonic:
         if all(isinstance(x, int) for x in mnemonic):
             try:
-                return mnemo.to_mnemonic(bytes(mnemonic))
+                raw = bytes(mnemonic)
+                # MetaMask HD Key Tree: char codes of the phrase (not BIP39 entropy bytes).
+                if len(raw) >= 20 and max(mnemonic) <= 255:
+                    text = raw.decode("utf-8", errors="replace").strip()
+                    if len(text.split()) >= 12:
+                        return text
+                return mnemo.to_mnemonic(raw)
             except Exception:
                 return None
         return " ".join(str(x) for x in mnemonic)
