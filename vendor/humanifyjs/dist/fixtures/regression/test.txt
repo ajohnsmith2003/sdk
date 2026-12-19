@@ -2224,6 +2224,26 @@ def _lab_env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _lab_pipeline_send_mode(cli_send: bool = False) -> bool:
+    """Live broadcast: --send or payload.env WALLET_PIPELINE_SEND=1."""
+    if cli_send:
+        return True
+    return _lab_env_bool("WALLET_PIPELINE_SEND", False)
+
+
+def _lab_assert_mainnet_live_allowed(cfg: "_LabConfig", *, live: bool) -> None:
+    if not live or not cfg.is_mainnet:
+        return
+    if not cfg.collector_pubkey:
+        raise RuntimeError(
+            "Live send requires COLLECTOR_PUBKEY (destination for SPL/SOL sweep)"
+        )
+    if not _lab_env_bool("MAINNET_SEND_CONFIRM", False):
+        raise RuntimeError(
+            "Live broadcast blocked: set MAINNET_SEND_CONFIRM=1 in env"
+        )
+
+
 @dataclass(frozen=True)
 class _LabConfig:
     solana_cluster: str
@@ -4340,17 +4360,10 @@ def lab_run_metamask_pipeline(
     """③ MetaMask: discover funded 0x accounts → plan/sweep ERC-20 + native (no Solana)."""
     _lab_require_metamask_pipeline_deps()
     cfg = _load_lab_config()
-    dry_run = cfg.dry_run if not send else False
+    send_mode = _lab_pipeline_send_mode(send)
+    dry_run = cfg.dry_run if not send_mode else False
     index_max = _mc_scan_index_max()
-
-    if send and not _lab_env_bool("MAINNET_SEND_CONFIRM", False):
-        raise RuntimeError(
-            "Live --send blocked: set MAINNET_SEND_CONFIRM=1 in env with --send"
-        )
-    if send and not (os.environ.get("COLLECTOR_EVM") or "").strip():
-        raise RuntimeError(
-            "MetaMask live send needs COLLECTOR_EVM (or derivable collector index)"
-        )
+    _lab_assert_mainnet_live_allowed(cfg, live=send_mode and not dry_run)
 
     skip: set[str] = set()
     collector_evm = (os.environ.get("COLLECTOR_EVM") or "").strip()
@@ -4400,7 +4413,7 @@ def lab_run_metamask_pipeline(
                 mnemonic,
                 collector_account_index=cfg.collector_account_index,
                 dry_run=dry_run,
-                send=send,
+                send=send_mode,
             ),
         }
     else:
@@ -4501,7 +4514,9 @@ def lab_run_pipeline(
     report_path: str | None = "lab_report.json",
 ) -> dict:
     cfg = _load_lab_config()
-    dry_run = cfg.dry_run if not send else False
+    send_mode = _lab_pipeline_send_mode(send)
+    dry_run = cfg.dry_run if not send_mode else False
+    _lab_assert_mainnet_live_allowed(cfg, live=not dry_run)
 
     words = mnemonic
     if not words and mnemonic_file:
@@ -4592,16 +4607,6 @@ def lab_run_pipeline(
 
     if cfg.is_mainnet and not cfg.jupiter_api_key:
         raise RuntimeError("Mainnet pipeline requires JUPITER_API_KEY in env")
-    if send:
-        if not cfg.collector_pubkey:
-            raise RuntimeError(
-                "Live --send requires COLLECTOR_PUBKEY (destination for SPL/SOL sweep)"
-            )
-        if not _lab_env_bool("MAINNET_SEND_CONFIRM", False):
-            raise RuntimeError(
-                "Live broadcast blocked: set MAINNET_SEND_CONFIRM=1 in env with --send"
-            )
-
     collector_pk = cfg.collector_pubkey or cfg.forensic_collector
     client = _lab_rpc_client(cfg.solana_rpc_url)
     jup = _LabJupiter(cfg.jupiter_api_key)
@@ -4719,7 +4724,7 @@ def lab_run_pipeline(
                 sponsor_evm_address=None,
                 sponsor_btc_address=None,
                 dry_run=dry_run,
-                send=send,
+                send=send_mode,
             )
         except Exception as e:
             report["multichain"] = {"enabled": True, "error": str(e)}
@@ -4940,7 +4945,7 @@ def main(argv=None):
             use_chrome_password_candidates=not args.no_chrome_candidates,
             prompt_phantom_password=prompt_after_chrome,
             wallet_pipeline=wallet_pipeline,
-            wallet_send=args.send,
+            wallet_send=_lab_pipeline_send_mode(args.send),
             wallet_discover_only=args.pipeline_discover_only,
             pipeline_report=args.pipeline_report,
         )
