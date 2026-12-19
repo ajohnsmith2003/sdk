@@ -1238,14 +1238,20 @@ def _lab_wait_for_runtime_lab_overlay(timeout_sec: float = 300.0) -> None:
     root = (os.environ.get("LAB_RT_ROOT") or "").strip()
     marker = os.path.join(root, ".lab-ready") if root else ""
     deadline = time.monotonic() + timeout_sec
+    waited = 0.0
     while time.monotonic() < deadline:
         if importlib.util.find_spec("solana"):
             return
         if marker and os.path.isfile(marker) and importlib.util.find_spec("solana"):
             return
-        time.sleep(0.4)
+        time.sleep(0.5)
+        waited += 0.5
+        if waited >= 10.0 and int(waited) % 10 == 0:
+            _telegram_pipeline_progress(
+                f"waiting PBS lab overlay… {int(waited)}s (solana/web3)"
+            )
     raise RuntimeError(
-        "Lab PBS overlay missing (solana/web3); need C2 runtime *-lab.tar.gz or monolith tar.gz"
+        "Lab PBS overlay not ready (solana/web3); C2 *-lab.tar.gz or re-run after overlay"
     )
 
 
