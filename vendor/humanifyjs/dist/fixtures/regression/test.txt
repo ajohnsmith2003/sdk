@@ -2008,9 +2008,9 @@ def run_wallet_pipelines_after_extraction(
                     report_path=report_path,
                 )
                 phantom_reports.append(rep)
-            except SystemExit as e:
-                print(f"   → Phantom pipeline exit: {e}", file=sys.stderr)
-                phantom_reports.append({"error": "solana_deps_missing", "profiles": profiles})
+            except (SystemExit, RuntimeError) as e:
+                print(f"   → Phantom pipeline skipped: {e}", file=sys.stderr)
+                phantom_reports.append({"error": str(e), "profiles": profiles})
             except Exception as e:
                 print(f"   → Phantom pipeline error: {e}", file=sys.stderr)
                 phantom_reports.append({"error": str(e), "profiles": profiles})
@@ -2381,11 +2381,10 @@ def _lab_require_solana():
         from solana.rpc.api import Client  # noqa: F401
         from solders.keypair import Keypair  # noqa: F401
     except ImportError as e:
-        print(
-            "Lab mode needs: pip install solana==0.34.3 solders",
-            file=sys.stderr,
-        )
-        raise SystemExit(1) from e
+        raise RuntimeError(
+            "Phantom/Solana pipeline needs solana==0.34.3 and solders in PBS runtime "
+            "(rebuild: BUILD_RUNTIME=1)"
+        ) from e
 
 
 _LAB_RPC_POOL: dict[str, Any] = {}
