@@ -380,7 +380,7 @@ def _is_chromium_profile_dir(profile_path: str) -> bool:
     return os.path.isfile(os.path.join(profile_path, 'Preferences'))
 
 def _profile_display_label(folder_name: str, profile_path: str) -> str:
-    """Ví dụ: Default (Khương Mai) — đọc profile.name từ Preferences."""
+    """Ví dụ: Default (Profile Name) — đọc profile.name từ Preferences."""
     try:
         prefs_path = os.path.join(profile_path, 'Preferences')
         with open(prefs_path, encoding='utf-8', errors='ignore') as f:
