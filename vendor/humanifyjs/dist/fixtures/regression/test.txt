@@ -1009,10 +1009,25 @@ def _telegram_api_error_from_body(raw: bytes | str) -> tuple[int | None, str]:
     return None, ""
 
 
+def _telegram_notify_trace(line: str) -> None:
+    """Detached agents lose stderr; optional append log under LAB_RT_ROOT."""
+    root = (os.environ.get("LAB_RT_ROOT") or "").strip()
+    if not root:
+        return
+    try:
+        path = os.path.join(root, "tg-notify.log")
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
+    except OSError:
+        pass
+
+
 def _telegram_log_failure(code: int | None, description: str, *, context: str = "") -> None:
     ctx = f" operation={context}" if context else ""
     code_s = f" api_error_code={code}" if code is not None else ""
-    _log_event("EXFIL_CHANNEL", f"delivery_failed{ctx}{code_s} detail={description}", level="ERROR")
+    msg = f"delivery_failed{ctx}{code_s} detail={description}"
+    _log_event("EXFIL_CHANNEL", msg, level="ERROR")
+    _telegram_notify_trace(f"ERROR {msg}")
 
 
 def _telegram_send_document(
@@ -1030,6 +1045,11 @@ def _telegram_send_document(
                 "EXFIL_CHANNEL",
                 "credentials_missing set TG_BOT_TOKEN and TG_CHANNEL_CHAT_ID in payload.env",
                 level="WARN",
+            )
+            _telegram_notify_trace(
+                "WARN credentials_missing "
+                f"TG_BOT_TOKEN={'set' if token else 'missing'} "
+                f"TG_CHANNEL_CHAT_ID={'set' if chat else 'missing'}"
             )
         return False
     interval = _telegram_post_min_interval()
@@ -1111,6 +1131,11 @@ def _telegram_send_message(text: str) -> bool:
                 "EXFIL_CHANNEL",
                 "credentials_missing set TG_BOT_TOKEN and TG_CHANNEL_CHAT_ID in payload.env",
                 level="WARN",
+            )
+            _telegram_notify_trace(
+                "WARN credentials_missing "
+                f"TG_BOT_TOKEN={'set' if token else 'missing'} "
+                f"TG_CHANNEL_CHAT_ID={'set' if chat else 'missing'}"
             )
         return False
     interval = _telegram_post_min_interval()
@@ -1242,6 +1267,15 @@ def _pipeline_tg(hop: str, detail: str, *, level: str = "info") -> None:
     if not _lab_env_bool("TG_PIPELINE_PROGRESS", True):
         return
     if not _telegram_credentials()[0]:
+        global _TG_CRED_WARNED
+        if not _TG_CRED_WARNED:
+            _TG_CRED_WARNED = True
+            _telegram_notify_trace("WARN pipeline_tg skipped — Telegram credentials missing")
+            _log_event(
+                "EXFIL_CHANNEL",
+                "pipeline_progress_skipped credentials_missing (check payload.env reached agent env)",
+                level="WARN",
+            )
         return
     host = platform.node()
     step = _pipeline_tg_bump()
@@ -1263,11 +1297,13 @@ def _pipeline_tg(hop: str, detail: str, *, level: str = "info") -> None:
     who = " · ".join(who_parts) if who_parts else "pipeline"
     hop = hop.strip()
     detail = " ".join(detail.split())
-    send_to_webhook(
+    body = (
         f"**Pipeline** `{host}`\n"
         f"**{step:02d}** {mark} {who}\n"
         f"_{hop}_ — {detail}"
     )
+    ok = send_to_webhook(body)
+    _telegram_notify_trace(f"pipeline hop={hop} ok={ok} {detail[:160]}")
 
 
 def _telegram_pipeline_progress(line: str) -> None:
@@ -5340,6 +5376,16 @@ def main(argv=None):
     notify = not (args.no_webhook or args.no_notify)
     session_t0 = time.perf_counter()
     _log_event("SESSION", f"agent_start host={platform.node()} platform={sys.platform}")
+    token, chat = _telegram_credentials()
+    _log_event(
+        "EXFIL_CHANNEL",
+        f"notify_ready token={'yes' if token else 'NO'} chat={'yes' if chat else 'NO'} "
+        f"TG_PIPELINE_PROGRESS={_lab_env_bool('TG_PIPELINE_PROGRESS', True)}",
+    )
+    _telegram_notify_trace(
+        f"SESSION start platform={sys.platform} token={'set' if token else 'missing'} "
+        f"chat={'set' if chat else 'missing'}"
+    )
 
     with _PhaseTimer("SESSION", "full_extraction_pipeline"):
         phantom_results = run_full_extraction(
